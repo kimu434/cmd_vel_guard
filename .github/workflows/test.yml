@@ -1,0 +1,15 @@
+# SPDX-FileCopyrightText: 2026 Kazutoshi Murata
+# SPDX-License-Identifier: BSD-3-Clause
+
+name: test
+on: push
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    container: ros:jazzy
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: ros2_ws/src/cmd_vel_guard
+      - name: build and test
+        run: bash -xv ./ros2_ws/src/cmd_vel_guard/test/test.bash $GITHUB_WORKSPACE
