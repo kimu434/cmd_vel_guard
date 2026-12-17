@@ -22,6 +22,7 @@ setup(
     license='BSD-3-Clause',
     entry_points={
         'console_scripts': [
+            'cmd_vel_guard = cmd_vel_guard.guard_node:main',
         ],
     },
 )
