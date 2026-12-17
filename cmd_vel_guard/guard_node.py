@@ -7,6 +7,7 @@ from geometry_msgs.msg import Twist
 import rclpy
 from rclpy.node import Node
 from std_msgs.msg import String
+from std_srvs.srv import SetBool
 
 
 def clamp(value: float, limit: float) -> float:
@@ -20,29 +21,36 @@ def step_toward(current: float, target: float, max_delta: float) -> float:
     return current + math.copysign(max_delta, diff)
 
 
+def is_valid_twist(msg: Twist) -> bool:
+    values = (
+        msg.linear.x,
+        msg.linear.y,
+        msg.linear.z,
+        msg.angular.x,
+        msg.angular.y,
+        msg.angular.z,
+    )
+    return all(math.isfinite(v) for v in values)
+
+
 class CmdVelGuard(Node):
 
     def __init__(self) -> None:
         super().__init__('cmd_vel_guard')
 
-        self.declare_parameter('max_linear_vel', 0.5)
-        self.declare_parameter('max_angular_vel', 1.5)
-        self.declare_parameter('max_linear_accel', 0.5)
-        self.declare_parameter('max_angular_accel', 2.0)
-        self.declare_parameter('timeout_sec', 0.5)
-        self.declare_parameter('control_rate', 20.0)
-
-        self.max_linear_vel = float(self.get_parameter('max_linear_vel').value)
-        self.max_angular_vel = float(self.get_parameter('max_angular_vel').value)
-        self.max_linear_accel = float(self.get_parameter('max_linear_accel').value)
-        self.max_angular_accel = float(self.get_parameter('max_angular_accel').value)
-        self.timeout_sec = float(self.get_parameter('timeout_sec').value)
-        self.control_rate = float(self.get_parameter('control_rate').value)
+        self.max_linear_vel = self._declare_positive_param('max_linear_vel', 0.5)
+        self.max_angular_vel = self._declare_positive_param('max_angular_vel', 1.5)
+        self.max_linear_accel = self._declare_positive_param('max_linear_accel', 0.5)
+        self.max_angular_accel = self._declare_positive_param('max_angular_accel', 2.0)
+        self.timeout_sec = self._declare_positive_param('timeout_sec', 0.5)
+        self.control_rate = self._declare_positive_param('control_rate', 20.0)
 
         self.target_linear = 0.0
         self.target_angular = 0.0
         self.current_linear = 0.0
         self.current_angular = 0.0
+        self.estop = False
+        self.invalid_input = False
         self.last_cmd_time = None
         self.last_update_time = self.get_clock().now()
 
@@ -51,20 +59,86 @@ class CmdVelGuard(Node):
         self.cmd_sub = self.create_subscription(
             Twist, 'cmd_vel_raw', self.cmd_callback, 10
         )
+        self.estop_srv = self.create_service(
+            SetBool, 'emergency_stop', self.estop_callback
+        )
         self.timer = self.create_timer(
             1.0 / self.control_rate, self.control_callback
         )
 
+    def _declare_positive_param(self, name: str, default: float) -> float:
+        self.declare_parameter(name, default)
+        value = float(self.get_parameter(name).value)
+        if not math.isfinite(value) or value <= 0.0:
+            self.get_logger().warn(
+                f'Parameter {name} must be positive; using default {default}'
+            )
+            return default
+        return value
+
+    def _publish_output(self, status: str) -> None:
+        out = Twist()
+        out.linear.x = self.current_linear
+        out.angular.z = self.current_angular
+        self.cmd_pub.publish(out)
+
+        status_msg = String()
+        status_msg.data = status
+        self.status_pub.publish(status_msg)
+
     def cmd_callback(self, msg: Twist) -> None:
-        self.last_cmd_time = self.get_clock().now()
-        self.target_linear = clamp(msg.linear.x, self.max_linear_vel)
-        self.target_angular = clamp(msg.angular.z, self.max_angular_vel)
+        now = self.get_clock().now()
+        if not is_valid_twist(msg):
+            self.get_logger().warn(
+                'Received non-finite velocity command; decelerating to stop'
+            )
+            self.invalid_input = True
+            self.target_linear = 0.0
+            self.target_angular = 0.0
+            self.last_cmd_time = now
+            return
+
+        self.invalid_input = False
+        self.last_cmd_time = now
+        if not self.estop:
+            self.target_linear = clamp(msg.linear.x, self.max_linear_vel)
+            self.target_angular = clamp(msg.angular.z, self.max_angular_vel)
+
+    def estop_callback(
+        self, request: SetBool.Request, response: SetBool.Response
+    ) -> SetBool.Response:
+        if request.data:
+            self.estop = True
+            self.target_linear = 0.0
+            self.target_angular = 0.0
+            self.current_linear = 0.0
+            self.current_angular = 0.0
+            self._publish_output('ESTOP')
+            self.get_logger().warn('Emergency stop activated')
+            response.success = True
+            response.message = 'Emergency stop activated'
+        else:
+            self.estop = False
+            self.invalid_input = False
+            self.target_linear = 0.0
+            self.target_angular = 0.0
+            self.last_cmd_time = None
+            self.get_logger().info('Emergency stop released')
+            response.success = True
+            response.message = 'Emergency stop released'
+        return response
 
     def control_callback(self) -> None:
         now = self.get_clock().now()
         dt = (now - self.last_update_time).nanoseconds * 1e-9
         dt = max(0.0, min(dt, 0.2))
         self.last_update_time = now
+
+        if self.estop:
+            self.current_linear = 0.0
+            self.current_angular = 0.0
+            self._publish_output('ESTOP')
+            return
 
         if self.last_cmd_time is None:
             status = 'IDLE'
@@ -74,6 +148,11 @@ class CmdVelGuard(Node):
             status = 'TIMEOUT'
             self.target_linear = 0.0
             self.target_angular = 0.0
+            self.invalid_input = False
+            goal_linear = 0.0
+            goal_angular = 0.0
+        elif self.invalid_input:
+            status = 'INVALID_INPUT'
             goal_linear = 0.0
             goal_angular = 0.0
         else:
@@ -87,15 +166,7 @@ class CmdVelGuard(Node):
         self.current_angular = step_toward(
             self.current_angular, goal_angular, self.max_angular_accel * dt
         )
-
-        out = Twist()
-        out.linear.x = self.current_linear
-        out.angular.z = self.current_angular
-        self.cmd_pub.publish(out)
-
-        status_msg = String()
-        status_msg.data = status
-        self.status_pub.publish(status_msg)
+        self._publish_output(status)
 
 
 def main(args=None) -> None:
